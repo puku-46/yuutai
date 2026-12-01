@@ -34,13 +34,13 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-from common import apply_and_save, fetch_sheet, setup_page
+from common import OWNERS, apply_and_save, current_user, fetch_sheet, is_admin, setup_page
 
 # ---------------------------------------------------------
 # 定数
 # ---------------------------------------------------------
 CACHE_SECONDS = 300  # 株価を使い回す時間(秒)
-DEFAULT_MEMBERS = ["夫", "妻", "長男", "長女", "その他"]  # ページ1の OWNERS と同じ(settingsタブが空のときだけ使う)
+DEFAULT_MEMBERS = OWNERS  # common.py の OWNERS と同じ(settingsタブが空のときだけ使う)
 DEFAULT_THRESHOLD = 3.0  # 前日比 ±% の初期値
 FX_USDJPY = "USDJPY=X"  # ドル円レートの取得に使う
 JST = ZoneInfo("Asia/Tokyo")
@@ -398,7 +398,8 @@ def get_threshold(settings: pd.DataFrame, owner: str) -> float:
 def select_owner(owners: list) -> str:
     """名義の選択。選んだ人を session_state に覚え、他のページでも使えるようにする"""
     saved = st.session_state.get("selected_owner")
-    index = owners.index(saved) if saved in owners else 0
+    me = current_user()
+    index = owners.index(saved) if saved in owners else (owners.index(me) if me in owners else 0)
     owner = st.radio("誰の株を見ますか?", owners, index=index, horizontal=True)
     st.session_state["selected_owner"] = owner
     return owner
@@ -726,7 +727,8 @@ def render_all_view(data: dict, owners: list, extra_owners: list) -> None:
 
 def render_settings_tab(owner: str, settings: pd.DataFrame) -> None:
     st.subheader(f"{owner}さんの通知設定")
-    row = settings[settings["名義"] == owner].iloc[0]
+    found = settings[settings["名義"] == owner]
+    row = found.iloc[0] if len(found) else pd.Series({"通知ON": True})  # settingsに行がない名義は初期値
     with st.form(f"settings_{owner}"):
         threshold = st.number_input(
             "しきい値(前日比 ±%)", min_value=0.1, max_value=50.0, step=0.5,
@@ -749,6 +751,8 @@ def render_settings_tab(owner: str, settings: pd.DataFrame) -> None:
             return base[COLUMNS["settings"]]
         apply_and_save("settings", COLUMNS["settings"], modifier, f"{owner}さんの通知設定を保存しました。")
 
+    if not is_admin():  # メンバーの追加は「やす」だけ
+        return
     with st.expander("👤 メンバーを追加"):
         with st.form("add_member", clear_on_submit=True):
             new_name = st.text_input("名前(例: 祖母)")
@@ -782,7 +786,11 @@ def main() -> None:
     # settings に無い名義(シートに直接入力した行など)も、全員の一覧には含める
     sheet_owners = list(data["holdings"]["名義"]) + list(data["watch"]["名義"])
     extra_owners = [o for o in dict.fromkeys(sheet_owners) if o and o not in owners]
-    owner = select_owner(owners + [ALL])
+    if is_admin():
+        owner = select_owner(owners + [ALL])  # やす: 全員分を選べる
+    else:
+        owner = current_user()  # ぼーちゃん・ぷく: 自分の分だけ(選択欄は出さない)
+        st.caption(f"👤 {owner}さんの保有株・注目株です")
     threshold = get_threshold(settings, owner)  # 「全員」のときは初期値(一覧では名義ごとのしきい値を使う)
 
     left, right = st.columns([4, 1])
