@@ -7,9 +7,12 @@ import pandas as pd
 import streamlit as st
 
 from common import (
+    OWNERS,
     apply_and_save,
+    current_user,
     esc,
     fetch_sheet,
+    is_admin,
     parse_date,
     setup_page,
     today_jst,
@@ -32,7 +35,6 @@ COLUMNS = [
 STATUS_LIST = ["未到着", "保有中（未使用）", "利用手続き中", "一部利用", "利用完了", "期限切れ"]
 DONE_STATUSES = ("利用完了", "期限切れ")  # 期限アラートの対象外にするステータス
 ACTIVE_PRIORITY = ["利用手続き中", "一部利用", "保有中（未使用）", "未到着"]  # 会社全体のステータス決定用
-OWNERS = ["夫", "妻", "長男", "長女", "その他"]
 CATEGORIES = ["飲食・お食事券", "買い物・割引券", "QUOカード・金券", "カタログギフト", "自社商品", "その他"]
 UNITS = ["円", "枚", "個", "冊", "回", "口", "ポイント", "なし"]
 NO_UNIT = "なし"
@@ -41,6 +43,7 @@ CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩"
 BEN_KEYS = ["内容", "カテゴリ", "数量", "単位", "有効期限", "ステータス"]
 
 today = today_jst()
+OWNER_CHOICES = OWNERS if is_admin() else [current_user()]  # やす以外は自分の名義だけ選べる
 
 
 def save(modifier, message):
@@ -259,6 +262,8 @@ if not load_ok:
 
 if "優待明細" not in df.columns:
     df["優待明細"] = ""
+if not is_admin():  # やす以外は、自分の名義の分だけ表示・操作できる
+    df = df[df["名義"] == current_user()].reset_index(drop=True)
 # 画面表示用（スプレッドシートには書かない）: 各社の優待リスト
 df["_b"] = [get_benefits(r) for _, r in df.iterrows()]
 
@@ -300,6 +305,8 @@ if st.sidebar.button(
 ):
     def mark_expired(d):
         for pos in d.index:
+            if not is_admin() and d.loc[pos, "名義"] != current_user():
+                continue  # 他の人の分は触らない
             bs = get_benefits(d.loc[pos])
             changed = False
             for b in bs:
@@ -362,25 +369,19 @@ tab1, tab_use, tab2, tab3, tab4 = st.tabs(
 # ---------------------------------------------------------
 # TAB 1: 優待一覧
 # ---------------------------------------------------------
-def benefit_line_html(b, mark=""):
+def benefit_html(b):
     exp = parse_date(b["有効期限"])
     urgent = exp is not None and is_active(b) and (exp - today).days <= 30
     exp_color = "#d9534f" if urgent else "inherit"
-    exp_text = esc(b["有効期限"]) if b["有効期限"] else "期限なし"
-    content = esc(b["内容"]) or "（内容未入力）"
-    cat = esc(b["カテゴリ"])
-    cat_html = (
-        f'<span style="font-size:0.8em; opacity:0.7;">　🏷️ {cat}</span>' if cat else ""
-    )
-    return (
-        '<div style="padding:6px 0; border-top:1px solid rgba(128,128,128,0.25);">'
-        f"<div><b>{mark}{content}</b>{cat_html}</div>"
-        '<div style="font-size:0.9em;">'
-        f"🔢 残り <b>{esc(fmt_amount(b['数量'], b['単位']))}</b>　"
-        f'📅 <span style="color:{exp_color}; font-weight:bold;">{exp_text}</span>　'
-        f"📌 {esc(b['ステータス'])}"
-        "</div></div>"
-    )
+    exp_text = esc(b["有効期限"]) if b["有効期限"] else "なし"
+    return f"""
+        <p>🎁 <b>内容:</b> {esc(b['内容'])}</p>
+        <p>🔢 <b>残り:</b> {esc(fmt_amount(b['数量'], b['単位']))}</p>
+        <p>🏷️ <b>カテゴリ:</b> {esc(b['カテゴリ'])}</p>
+        <p>📅 <b>有効期限:</b>
+           <span style="color:{exp_color}; font-weight:bold;">{exp_text}</span></p>
+        <p>📌 <b>ステータス:</b> {esc(b['ステータス'])}</p>
+    """
 
 
 with tab1:
@@ -415,12 +416,12 @@ with tab1:
                             f"<p>👤 <b>名義:</b> {esc(row['名義'])}</p>",
                             unsafe_allow_html=True,
                         )
-                        lines = "".join(
-                        benefit_line_html(b, f"{CIRCLED[i]} " if len(bs) > 1 else "")
-                        for i, b in enumerate(bs)
-                        )
-                        st.markdown(lines, unsafe_allow_html=True)
-                        
+                        if len(bs) > 1:
+                            for t, b in zip(st.tabs([f"優待{CIRCLED[i]}" for i in range(len(bs))]), bs):
+                                with t:
+                                    st.markdown(benefit_html(b), unsafe_allow_html=True)
+                        else:
+                            st.markdown(benefit_html(bs[0]), unsafe_allow_html=True)
                         if memo_html:
                             st.markdown(f"<p>📝 <i>{memo_html}</i></p>", unsafe_allow_html=True)
 
@@ -571,7 +572,7 @@ with tab2:
         with col_a:
             code = st.text_input("銘柄コード (例: 7550)", key=f"add_code_{ver}")
             name = st.text_input("銘柄名 (例: ゼンショーHD) ※必須", key=f"add_name_{ver}")
-            owner = st.selectbox("名義", OWNERS, key=f"add_owner_{ver}")
+            owner = st.selectbox("名義", OWNER_CHOICES, key=f"add_owner_{ver}")
         with col_b:
             rights_month = st.text_input("権利確定月 (例: 3月/9月)", key=f"add_rm_{ver}")
             arrival_date = st.date_input("到着日 / 到着予定日", value=today, key=f"add_arr_{ver}")
@@ -639,7 +640,7 @@ with tab3:
         with st.form("yutai_edit_form"):
             st.markdown("##### 🏢 会社情報")
             col_ea, col_eb = st.columns(2)
-            owner_opts = with_current(OWNERS, target_row["名義"])
+            owner_opts = with_current(OWNER_CHOICES, target_row["名義"])
             with col_ea:
                 e_code = st.text_input("銘柄コード", value=target_row["銘柄コード"], key=f"e_code_{k}")
                 e_name = st.text_input("銘柄名", value=target_row["銘柄名"], key=f"e_name_{k}")
