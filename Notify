@@ -32,7 +32,7 @@ from notify_common import WEBHOOK_URL, open_spreadsheet, send_line  # スプレ�
 
 JST = ZoneInfo("Asia/Tokyo")
 
-DEFAULT_MEMBERS = ["夫", "妻", "長男", "長女", "その他"]  # ページ2(2_stocks.py)と同じ
+DEFAULT_MEMBERS = ["やす", "ぼーちゃん", "長男", "ぷく", "その他"]  # common.py の OWNERS と同じ
 DEFAULT_THRESHOLD = 3.0
 FX_CODE = "USDJPY=X"  # ドル円レート(円換算に使う)
 US_SESSION = "前場引け"  # 米国株を通知に入れる回
