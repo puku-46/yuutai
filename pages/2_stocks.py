@@ -5,7 +5,7 @@
 認証・接続: common.py の setup_page / fetch_sheet / apply_and_save をそのまま使う
 
 スプレッドシートのタブ(1行目がヘッダー。名前は半角英数で一致させる):
-  holdings  名義 / 銘柄コード / 銘柄名 / 取得単価 / 株数 / 証券会社 / 取得日
+  holdings  名義 / 銘柄コード / 銘柄名 / 取得単価 / 株数 / 証券会社 / 取得日 / 取得単価(円)
   watch     名義 / 銘柄コード / 銘柄名 / 目標価格
   settings  名義 / しきい値(%) / 通知ON
   brokers   証券会社 / URL   (証券会社とリンク先の一覧。家族で共通。無くても他の機能は動く)
@@ -15,6 +15,9 @@ holdings の「証券会社」には、brokers に登録した証券会社名を
 【通貨のルール】
   日本株(7203.T など) … 取得単価・目標価格は「円」
   米国株(BDX など)    … 取得単価・目標価格は「ドル」(その銘柄の売買通貨で入力する)
+  香港株(0019.HK など) … 取得単価・目標価格は「香港ドル」
+  外国株の「取得単価(円)」… 証券会社の画面に円での取得単価(取得コスト)が出ている場合に入力すると、
+                          為替込み損益をその値で正確に計算する(取得日からの推定より優先)。日本株は入力不要。
   評価額・含み損益は、米国株を現在のドル円レート(USDJPY=X)で円換算して表示・合計する。
 【取得単価】
   空欄 = 不明(含み損益は計算しない) / 0 = 無償取得(スピンオフ・株式分配など。評価額の全額が含み益)
@@ -42,18 +45,19 @@ from common import OWNERS, apply_and_save, current_user, fetch_sheet, is_admin, 
 CACHE_SECONDS = 300  # 株価を使い回す時間(秒)
 DEFAULT_MEMBERS = OWNERS  # common.py の OWNERS と同じ(settingsタブが空のときだけ使う)
 DEFAULT_THRESHOLD = 3.0  # 前日比 ±% の初期値
-FX_USDJPY = "USDJPY=X"  # ドル円レートの取得に使う
+FX_CODES = {"USD": "USDJPY=X", "HKD": "HKDJPY=X"}  # 円換算に使う為替レートの銘柄コード(通貨 -> コード)
+FX_USDJPY = FX_CODES["USD"]
 JST = ZoneInfo("Asia/Tokyo")
 ALL = "全員"  # 名義の選択肢。家族全員の一覧(閲覧専用)
 
 COLUMNS = {
-    "holdings": ["名義", "銘柄コード", "銘柄名", "取得単価", "株数", "証券会社", "取得日"],
+    "holdings": ["名義", "銘柄コード", "銘柄名", "取得単価", "株数", "証券会社", "取得日", "取得単価(円)"],
     "watch": ["名義", "銘柄コード", "銘柄名", "目標価格"],
     "settings": ["名義", "しきい値(%)", "通知ON"],
     "brokers": ["証券会社", "URL"],
 }
 NO_BROKER = "（選択しない）"
-NUMERIC_COLUMNS = ["取得単価", "株数", "目標価格", "しきい値(%)"]
+NUMERIC_COLUMNS = ["取得単価", "株数", "目標価格", "しきい値(%)", "取得単価(円)"]
 TRUE_VALUES = ["TRUE", "1", "はい", "ON"]
 TEXT_COLUMNS = ("銘柄コード", "銘柄名", "証券会社", "通知", "通貨")
 
@@ -100,7 +104,9 @@ def typed(kind: str, df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     for c in NUMERIC_COLUMNS:
         if c in df:
-            df[c] = pd.to_numeric(df[c].astype(str).str.replace(",", ""), errors="coerce")
+            # 全角の数字(０, １２３)・全角カンマも半角にそろえてから数値にする
+            half = df[c].astype(str).map(lambda x: unicodedata.normalize("NFKC", x))
+            df[c] = pd.to_numeric(half.str.replace(",", ""), errors="coerce")
     if "通知ON" in df:
         df["通知ON"] = df["通知ON"].astype(str).str.strip().str.upper().isin(TRUE_VALUES)
     for c in ["名義", "銘柄コード", "銘柄名", "証券会社", "URL"]:
@@ -214,6 +220,9 @@ def normalize_code(raw: str) -> str:
     """日本株は '7203' / '７２０３' / '7203.t' / '285A' -> '7203.T'。
     米国株などアルファベットのコード('BDX', 'embc')は .T を付けずそのまま('BDX')。"""
     code = unicodedata.normalize("NFKC", raw).strip().upper()
+    if code.endswith(".HK"):  # 香港株: 19.HK -> 0019.HK (Yahooの表記は4桁)
+        num = code[:-3]
+        return f"{num.zfill(4)}.HK" if num.isdigit() else code
     if "." in code:
         return code
     if re.fullmatch(r"\d{3}[0-9A-Z]", code):  # 日本株: 数字3桁+数字or英字1桁
@@ -222,9 +231,11 @@ def normalize_code(raw: str) -> str:
 
 
 def currency_of(code: str) -> str:
-    """銘柄コードから売買通貨を判定: 日本株=円 / サフィックスなし=米国株=USD / それ以外は未対応('?')"""
+    """銘柄コードから売買通貨を判定: 日本株=円 / サフィックスなし=米国株=USD / .HK=香港株=HKD / それ以外は未対応('?')"""
     if code.endswith(".T"):
         return "円"
+    if code.endswith(".HK"):
+        return "HKD"
     if "." not in code:
         return "USD"
     return "?"
@@ -251,28 +262,31 @@ def fetch_price(code: str) -> dict:
 
 
 def rate_to_jpy(cur: str):
-    """その通貨1単位あたりの円。円=1.0、USD=ドル円レート。取得できない/未対応は None。"""
+    """その通貨1単位あたりの円。円=1.0、USD=ドル円、HKD=香港ドル円。取得できない/未対応は None。"""
     if cur == "円":
         return 1.0
-    if cur == "USD":
-        return fetch_price(FX_USDJPY).get("last")
+    if cur in FX_CODES:
+        return fetch_price(FX_CODES[cur]).get("last")
     return None
 
 
-def fx_on(d: date):
-    """取得日(d)のドル円レート(終値。休日は直前の営業日)。取得できなければ None。過去の値は変わらないので使い回す。"""
+def fx_on(d: date, cur: str = "USD"):
+    """取得日(d)の為替レート(円/通貨1単位。終値。休日は直前の営業日)。取得できなければ None。過去の値は変わらないので使い回す。"""
+    pair = FX_CODES.get(cur)
+    if not pair:
+        return None
     cache = _store().setdefault("fx_hist", {})
-    if d in cache:
-        return cache[d]
+    if (pair, d) in cache:
+        return cache[(pair, d)]
     try:
-        closes = yf.Ticker(FX_USDJPY).history(start=d - timedelta(days=7), end=d + timedelta(days=1))["Close"].dropna()
+        closes = yf.Ticker(pair).history(start=d - timedelta(days=7), end=d + timedelta(days=1))["Close"].dropna()
         closes = closes[[x.date() <= d for x in closes.index]]
         if closes.empty:
             return None
         rate = float(closes.iloc[-1])
     except Exception:
         return None
-    cache[d] = rate
+    cache[(pair, d)] = rate
     return rate
 
 
@@ -324,15 +338,20 @@ def build_table(kind: str, df: pd.DataFrame, threshold: float, broker_urls: dict
             can_value = last is not None and rate is not None
             # 取得時レート(推定): 日本株は1、米国株は取得日のドル円(取得日が空欄なら None)
             buy_date = as_date(r.get("取得日"))
-            buy_rate = 1.0 if cur == "円" else (fx_on(buy_date) if cur == "USD" and buy_date else None)
+            buy_rate = 1.0 if cur == "円" else (fx_on(buy_date, cur) if cur in FX_CODES and buy_date else None)
+            # 円での取得単価(外国株で証券会社の画面に円の取得コストが出ている場合)。あれば為替込み損益に優先して使う
+            yen_cost = r.get("取得単価(円)")
+            has_yen = cur in FX_CODES and pd.notna(yen_cost) and yen_cost >= 0
             row["取得単価"] = cost if has_cost else None
             row["株数"] = qty
-            row["取得時レート(推定)"] = buy_rate if cur == "USD" else None
+            row["取得時レート(推定)"] = buy_rate if cur in FX_CODES else None
             # 評価額・含み損益は円換算(米国株は 現在値(ドル) × 株数 × ドル円)
             row["評価額"] = last * qty * rate if can_value else None
             row["含み損益"] = (last - cost) * qty * rate if can_value and has_cost else None
             # 為替込み損益: 取得額(円) = 取得単価 × 株数 × 取得時レート。無償取得(0)ならレート不要で取得額0円
-            if can_value and has_cost and cost == 0:
+            if can_value and has_yen:
+                row["為替込み損益"] = last * qty * rate - yen_cost * qty
+            elif can_value and has_cost and cost == 0:
                 row["為替込み損益"] = last * qty * rate
             elif can_value and has_cost and buy_rate:
                 row["為替込み損益"] = last * qty * rate - cost * qty * buy_rate
@@ -340,6 +359,9 @@ def build_table(kind: str, df: pd.DataFrame, threshold: float, broker_urls: dict
                 row["為替込み損益"] = None
             # 損益率は株価ベース(為替変動は含まない)。取得単価0だと割れないので「-」
             row["損益率%"] = (last - cost) / cost * 100 if last is not None and has_cost and cost > 0 else None
+            # 為替込み損益率%: 円の取得額に対する率(外国株で円の取得単価があるときだけ)
+            fx_pnl = row["為替込み損益"]
+            row["為替込み損益率%"] = fx_pnl / (yen_cost * qty) * 100 if has_yen and fx_pnl is not None and yen_cost * qty > 0 else None
         else:
             target = r["目標価格"]
             row["目標価格"] = target
@@ -365,6 +387,20 @@ def fmt_signed(v) -> str:
     return _trim(f"{v:+,.2f}")
 
 
+def with_name_index(table: pd.DataFrame) -> pd.DataFrame:
+    """銘柄名を表の左端に固定する(横にスクロールしても動かない)。
+    Streamlitの表は「行見出し(index)」が左端に固定される仕様なので、銘柄名をindexにする。
+    同じ名前の行があると色付けでエラーになるため、見えない文字を足して区別する。"""
+    t = table.copy()
+    counts, names = {}, []
+    for n in t["銘柄名"]:
+        k = counts.get(n, 0)
+        counts[n] = k + 1
+        names.append(str(n) + "\u200b" * k)
+    t.index = pd.Index(names, name="銘柄名")
+    return t.drop(columns="銘柄名")
+
+
 def style_table(table: pd.DataFrame, kind: str):
     """プラスは緑、マイナスは赤(日本の株アプリは逆の場合もあるので好みで入れ替え可)"""
     def color(v):
@@ -372,10 +408,10 @@ def style_table(table: pd.DataFrame, kind: str):
             return ""
         return "color: #d62728" if v < 0 else "color: #2ca02c" if v > 0 else ""
 
-    signed = ["前日比", "前日比%"] + (["含み損益", "為替込み損益", "損益率%"] if kind == "holdings" else [])
+    signed = ["前日比", "前日比%"] + (["含み損益", "為替込み損益", "損益率%", "為替込み損益率%"] if kind == "holdings" else [])
     fmt = {c: fmt_price for c in ["現在値", "取得単価", "目標価格"] if c in table}
     fmt["前日比"] = fmt_signed
-    fmt.update({c: "{:+.2f}%" for c in ["前日比%", "損益率%", "目標との差%"] if c in table})
+    fmt.update({c: "{:+.2f}%" for c in ["前日比%", "損益率%", "為替込み損益率%", "目標との差%"] if c in table})
     fmt.update({c: "{:,.0f}" for c in ["株数", "評価額"] if c in table})
     for c in ["含み損益", "為替込み損益"]:
         if c in table:
@@ -417,10 +453,11 @@ def render_summary(table: pd.DataFrame) -> None:
     c2.metric("含み損益 合計(円)", f"{pnl:+,.0f} 円", f"{pnl / cost * 100:+.2f}%" if cost else None)
     c3.metric("銘柄数", f"{table['銘柄コード'].nunique()} 銘柄")
     c4.metric("しきい値超え", f"{alerts} 銘柄")
-    if (table["通貨"] == "USD").any():
+    foreign = table["通貨"].isin(list(FX_CODES))
+    if foreign.any():
         fx = table["為替込み損益"]
-        usd_no_date = int(((table["通貨"] == "USD") & table["取得単価"].notna() & (table["取得単価"] > 0) & fx.isna()).sum())
-        note = f"(取得日が未入力の米国株 {usd_no_date} 銘柄は含まず)" if usd_no_date else ""
+        no_basis = int((foreign & fx.isna()).sum())
+        note = f"(取得日も円の取得単価も未入力の外国株 {no_basis} 銘柄は含まず)" if no_basis else ""
         st.caption(f"💴 為替込み損益 合計: {fx.sum():+,.0f} 円 {note}")
     missing = int(table["取得単価"].isna().sum())
     if missing:
@@ -431,18 +468,20 @@ def render_summary(table: pd.DataFrame) -> None:
 
 
 def render_fx_note(table: pd.DataFrame) -> None:
-    """米国株があるとき、円換算に使ったレートを表示する"""
-    if (table["通貨"] == "USD").any():
-        rate = rate_to_jpy("USD")
-        if rate:
-            st.caption(
-                f"💱 米国株は 1ドル={rate:,.2f}円 で円換算(評価額・含み損益)。"
-                "損益率%は株価ベースで、為替の変動は含みません。"
-            )
-        else:
-            st.warning("ドル円レートを取得できなかったため、米国株の評価額・含み損益は表示していません。")
+    """外国株があるとき、円換算に使ったレートを表示する"""
+    labels = {"USD": ("米国株", "1ドル"), "HKD": ("香港株", "1香港ドル")}
+    for cur, (what, unit) in labels.items():
+        if (table["通貨"] == cur).any():
+            rate = rate_to_jpy(cur)
+            if rate:
+                st.caption(
+                    f"💱 {what}は {unit}={rate:,.2f}円 で円換算(評価額・含み損益)。"
+                    "損益率%は株価ベースで、為替の変動は含みません。"
+                )
+            else:
+                st.warning(f"為替レート({cur})を取得できなかったため、{what}の評価額・含み損益は表示していません。")
     if (table["通貨"] == "?").any():
-        st.caption("※ 日本株・米国株以外(通貨が判定できない銘柄)は、円換算していません。")
+        st.caption("※ 日本株・米国株・香港株以外(通貨が判定できない銘柄)は、円換算していません。")
 
 
 def render_add_form(kind: str, owner: str, df: pd.DataFrame, broker_names: list = ()) -> None:
@@ -458,6 +497,11 @@ def render_add_form(kind: str, owner: str, df: pd.DataFrame, broker_names: list 
                          "分からない場合は空欄のままで構いません(その銘柄の含み損益は表示されません)。あとから編集できます。",
                 )
                 qty = st.number_input("株数", min_value=0, step=100, value=100)
+                yen_cost = st.number_input(
+                    "取得単価(円)※外国株のみ", min_value=0.0, step=1.0, value=None, placeholder="分かる場合だけ",
+                    help="外国株で、証券会社の画面に円での取得単価(取得コスト)が出ている場合に入力すると、"
+                         "為替込みの損益をその値で正確に計算します。日本株は入力不要です。",
+                )
                 buy_date = st.date_input(
                     "取得日(購入日)", value=None, min_value=date(2000, 1, 1), max_value=datetime.now(JST).date(),
                     help="米国株は、この日のドル円レートで為替込み損益を計算します。分からなければ空欄で構いません。"
@@ -488,6 +532,7 @@ def render_add_form(kind: str, owner: str, df: pd.DataFrame, broker_names: list 
                 "銘柄コード": code, "銘柄名": name, "取得単価": num_str(cost), "株数": num_str(qty),
                 "証券会社": "" if broker == NO_BROKER else broker,
                 "取得日": str(buy_date) if buy_date else "",
+                "取得単価(円)": num_str(yen_cost),
             }
         else:
             new = {"銘柄コード": code, "銘柄名": name, "目標価格": num_str(target)}
@@ -522,6 +567,11 @@ def render_edit_form(kind: str, owner: str, df: pd.DataFrame, broker_names: list
                 help="無償で取得した株(スピンオフなど)は 0。不明な場合は空欄。",
             )
             qty = st.number_input("株数", min_value=0, step=100, value=int(_num(r["株数"])), key=f"edit_qty_{k}")
+            yen_cost = st.number_input(
+                "取得単価(円)※外国株のみ", min_value=0.0, step=1.0, value=_opt(r.get("取得単価(円)")),
+                placeholder="分かる場合だけ", key=f"edit_yen_{k}",
+                help="外国株で、証券会社の画面に円での取得単価(取得コスト)が出ている場合に入力。日本株は入力不要。",
+            )
             buy_date = st.date_input(
                 "取得日(購入日)", value=as_date(r.get("取得日")), min_value=date(2000, 1, 1),
                 max_value=datetime.now(JST).date(), key=f"edit_date_{k}",
@@ -537,6 +587,7 @@ def render_edit_form(kind: str, owner: str, df: pd.DataFrame, broker_names: list
                 "銘柄コード": code, "銘柄名": r["銘柄名"], "取得単価": num_str(cost), "株数": num_str(qty),
                 "証券会社": "" if broker == NO_BROKER else broker,
                 "取得日": str(buy_date) if buy_date else "",
+                "取得単価(円)": num_str(yen_cost),
             }
         else:
             target = st.number_input(
@@ -614,7 +665,7 @@ def render_stock_tab(kind: str, owner: str, df: pd.DataFrame, threshold: float, 
                     "証券会社", display_text=r"#([^#]*)$", help="クリックすると、登録したリンク先が開きます"
                 )
             }
-        st.dataframe(style_table(table, kind), hide_index=True, column_config=config)
+        st.dataframe(style_table(with_name_index(table), kind), column_config=config)
         st.caption(
             f"⚠ = 前日比が ±{threshold:g}% 以上(通知対象) / "
             "現在値・取得単価は「通貨」列の通貨(円 or USD)、評価額・損益は円換算 / "
@@ -706,7 +757,7 @@ def render_all_view(data: dict, owners: list, extra_owners: list) -> None:
                 )
             }
             st.markdown("##### 保有株の一覧")
-            st.dataframe(style_table(table, "holdings"), hide_index=True, column_config=config)
+            st.dataframe(style_table(with_name_index(table), "holdings"), column_config=config)
             st.caption(
                 "⚠ = 前日比がその名義のしきい値以上 / 現在値・取得単価は「通貨」列の通貨(円 or USD)、評価額・損益は円換算 / "
                 "含み損益=株価の損益(為替差を除く)、為替込み損益=取得日のレートで計算(推定)"
@@ -721,7 +772,7 @@ def render_all_view(data: dict, owners: list, extra_owners: list) -> None:
         if wtable.empty:
             st.info("注目株が登録されていません。")
         else:
-            st.dataframe(style_table(wtable, "watch"), hide_index=True)
+            st.dataframe(style_table(with_name_index(wtable), "watch"))
             st.caption("⚠ = 前日比がその名義のしきい値以上 / 現在値・目標価格は「通貨」列の通貨(円 or USD)")
 
 
