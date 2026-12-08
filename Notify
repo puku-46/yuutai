@@ -22,6 +22,7 @@
 """
 import argparse
 import sys
+import unicodedata
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -71,7 +72,8 @@ def read_tab(ss, kind: str) -> pd.DataFrame:
             df[c] = df[c].astype(str).str.strip()
     for c in NUMERIC_COLUMNS:
         if c in df:
-            df[c] = pd.to_numeric(df[c].astype(str).str.replace(",", ""), errors="coerce")
+            half = df[c].astype(str).map(lambda x: unicodedata.normalize("NFKC", x))  # 全角数字も半角に
+            df[c] = pd.to_numeric(half.str.replace(",", ""), errors="coerce")
     if "通知ON" in df:
         df["通知ON"] = df["通知ON"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "はい", "ON"])
     return df
