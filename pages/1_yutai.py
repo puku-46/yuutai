@@ -184,6 +184,17 @@ def with_current(base, current):
     return base + [current] if current and current not in base else base
 
 
+def arrival_tag(r) -> str:
+    """同じ銘柄が複数行(到着ごと)あるとき、見分けるための目印"""
+    return f" ・{r['到着日']}到着" if r["到着日"] else ""
+
+
+def carry_over(b: dict) -> dict:
+    """前の到着の優待を、次の到着の入力欄の初期値にする(内容・カテゴリ・数量・単位を引き継ぎ、期限は入れ直し)"""
+    return {**blank_benefit(), "内容": b["内容"], "カテゴリ": b["カテゴリ"], "数量": b["数量"],
+            "単位": b["単位"], "ステータス": "保有中（未使用）"}
+
+
 def ben_title(bs, i):
     return f"優待{CIRCLED[i]}（{bs[i]['内容'] or '内容未入力'}）"
 
@@ -276,6 +287,7 @@ all_items = [(r["ID"], i, b) for _, r in df.iterrows() for i, b in enumerate(r["
 st.sidebar.header("🔍 フィルター & 操作")
 
 selected_status = st.sidebar.selectbox("ステータスで絞り込み", ["すべて"] + STATUS_LIST)
+show_done = st.sidebar.checkbox("利用完了・期限切れの到着も表示", value=False)
 
 owner_values = sorted({o for o in df["名義"] if o.strip()}) if not df.empty else []
 selected_owner = st.sidebar.selectbox("名義で絞り込み", ["すべて"] + owner_values)
@@ -325,6 +337,9 @@ filtered_df = df.copy()
 if not filtered_df.empty:
     def company_matches(r):
         bs = r["_b"]
+        # 1回分の到着(1行)の優待がすべて「利用完了/期限切れ」なら、初期状態では隠す
+        if selected_status == "すべて" and not show_done and not any(is_active(b) for b in bs):
+            return False
         if selected_status != "すべて" and not any(b["ステータス"] == selected_status for b in bs):
             return False
         if selected_category != "すべて" and not any(b["カテゴリ"] == selected_category for b in bs):
@@ -354,7 +369,7 @@ for _, _, b in all_items:
         expiring_soon += 1
 
 col1, col2, col3, col4 = st.columns(4)
-col1.metric("登録銘柄数", f"{len(df)} 社")
+col1.metric("登録銘柄数", f"{len({(r['名義'], r['銘柄コード'] or r['銘柄名']) for _, r in df.iterrows()})} 社")
 col2.metric("未使用・到着待ち優待", f"{unused_count} 件")
 col3.metric("⏰ 30日以内に期限切れ", f"{expiring_soon} 件")
 col4.metric("利用完了", f"{completed_count} 件")
@@ -387,7 +402,10 @@ def benefit_html(b):
 with tab1:
     st.subheader("保有・獲得株主優待 一覧")
     if filtered_df.empty:
-        st.info("該当するデータがありません。スプレッドシートにデータを入力するか、新規登録タブから追加してください。")
+        st.info(
+            "該当するデータがありません。新規登録タブから追加してください。"
+            "（利用完了・期限切れの到着は、サイドバーのチェックを入れると表示されます）"
+        )
     else:
         view_mode = st.radio("表示モード", ["カード表示", "テーブル表示"], horizontal=True)
         if view_mode == "テーブル表示":
@@ -409,11 +427,16 @@ with tab1:
             for idx, row in filtered_df.reset_index(drop=True).iterrows():
                 bs = row["_b"]
                 memo_html = esc(row["メモ"]).replace("\n", "<br>")
+                arrival = " / ".join(x for x in [
+                    f"権利確定月 {row['権利確定月']}" if row["権利確定月"] else "",
+                    f"到着 {row['到着日']}" if row["到着日"] else "",
+                ] if x)
                 with cols[idx % 3]:
                     with st.container(border=True):
                         st.markdown(
                             f"<h4 style='margin-top:0;'>[{esc(row['銘柄コード'])}] {esc(row['銘柄名'])}</h4>"
-                            f"<p>👤 <b>名義:</b> {esc(row['名義'])}</p>",
+                            f"<p>👤 <b>名義:</b> {esc(row['名義'])}</p>"
+                            + (f"<p>📬 {esc(arrival)}</p>" if arrival else ""),
                             unsafe_allow_html=True,
                         )
                         if len(bs) > 1:
@@ -472,7 +495,7 @@ with tab_use:
             mark = CIRCLED[i] if len(bs) > 1 else ""
             label = (
                 f"{r['銘柄名']} {mark}{gift}｜残り {fmt_amount(b['数量'], b['単位'])}"
-                f"｜期限 {b['有効期限'] or 'なし'}｜{r['名義']}"
+                f"｜期限 {b['有効期限'] or 'なし'}｜{r['名義']}{arrival_tag(r)}"
             )
             options.append((parse_date(b["有効期限"]) or date.max, f"{r['ID']}|{i}", label))
 
@@ -557,32 +580,50 @@ with tab_use:
 # TAB 2: 新規登録
 # ---------------------------------------------------------
 with tab2:
-    st.subheader("新しい株主優待情報を登録")
+    st.subheader("株主優待を登録（新しい銘柄・次の到着）")
     # 登録成功時にバージョンを進めて、フォームを空にする（失敗時は入力内容を残す）
     ver = st.session_state.get("yutai_add_form_ver", 0)
 
+    # 同じ銘柄の「次の到着」を追加するとき、前の到着から会社情報と優待の中身を引き継ぐ
+    src_options = {"（新しい銘柄を登録）": None}
+    src_options.update({
+        f"{r['ID']} : [{r['銘柄コード']}] {r['銘柄名']} ({r['名義']}){arrival_tag(r)}": r["ID"]
+        for _, r in df.iterrows()
+    })
+    src_label = st.selectbox(
+        "前の到着から引き継ぐ（同じ銘柄の次の到着を追加するとき）", list(src_options), key=f"add_src_{ver}",
+        help="選ぶと、銘柄・名義・優待の内容が入力済みになります。到着日と有効期限などを入れ直してください。",
+    )
+    src_id = src_options[src_label]
+    src_row = df[df["ID"] == src_id].iloc[0] if src_id else None
+    src_bens = src_row["_b"] if src_row is not None else None
+    sk = f"{ver}_{src_id or 'new'}"  # 引き継ぎ元を切り替えたとき、入力欄の値も切り替わるようにする
+
     n_add = int(st.number_input(
-        "この会社の優待内容の数（金券と割引券など複数あるとき増やす）",
-        min_value=1, max_value=MAX_BENEFITS, value=1, step=1, key=f"add_n_{ver}",
+        "この到着の優待内容の数（金券と割引券など複数あるとき増やす）",
+        min_value=1, max_value=MAX_BENEFITS, value=min(len(src_bens), MAX_BENEFITS) if src_bens else 1,
+        step=1, key=f"add_n_{sk}",
     ))
 
     with st.form(f"yutai_add_form_{ver}"):
         st.markdown("##### 🏢 会社情報")
         col_a, col_b = st.columns(2)
         with col_a:
-            code = st.text_input("銘柄コード (例: 7550)", key=f"add_code_{ver}")
-            name = st.text_input("銘柄名 (例: ゼンショーHD) ※必須", key=f"add_name_{ver}")
-            owner = st.selectbox("名義", OWNER_CHOICES, key=f"add_owner_{ver}")
+            code = st.text_input("銘柄コード (例: 7550)", value=src_row["銘柄コード"] if src_row is not None else "", key=f"add_code_{sk}")
+            name = st.text_input("銘柄名 (例: ゼンショーHD) ※必須", value=src_row["銘柄名"] if src_row is not None else "", key=f"add_name_{sk}")
+            owner_idx = OWNER_CHOICES.index(src_row["名義"]) if src_row is not None and src_row["名義"] in OWNER_CHOICES else 0
+            owner = st.selectbox("名義", OWNER_CHOICES, index=owner_idx, key=f"add_owner_{sk}")
         with col_b:
-            rights_month = st.text_input("権利確定月 (例: 3月/9月)", key=f"add_rm_{ver}")
-            arrival_date = st.date_input("到着日 / 到着予定日", value=today, key=f"add_arr_{ver}")
-            memo = st.text_area("メモ・使い道など", key=f"add_memo_{ver}")
+            rights_month = st.text_input("権利確定月 (この到着の分。例: 9月)", key=f"add_rm_{sk}")
+            arrival_date = st.date_input("到着日 / 到着予定日", value=today, key=f"add_arr_{sk}")
+            memo = st.text_area("メモ・使い道など", key=f"add_memo_{sk}")
 
         st.markdown("##### 🎁 優待内容")
         new_bens = []
         for i, t in enumerate(benefit_tabs(n_add)):
             with t:
-                new_bens.append(benefit_inputs(f"add_{ver}_{i}", blank_benefit()))
+                base = carry_over(src_bens[i]) if src_bens and i < len(src_bens) else blank_benefit()
+                new_bens.append(benefit_inputs(f"add_{sk}_{i}", base))
 
         submit_btn = st.form_submit_button("優待情報を追加する")
 
@@ -618,7 +659,7 @@ with tab3:
         st.info("編集対象のデータがありません。")
     else:
         edit_options = {
-            f"{r['ID']} : [{r['銘柄コード']}] {r['銘柄名']} ({r['名義']})": r["ID"]
+            f"{r['ID']} : [{r['銘柄コード']}] {r['銘柄名']} ({r['名義']}){arrival_tag(r)}": r["ID"]
             for _, r in df.iterrows()
         }
         selected_label = st.selectbox("編集・削除する優待を選択", list(edit_options.keys()))
@@ -719,7 +760,8 @@ with tab4:
                 st.bar_chart(s)
         with col_g2:
             st.write("▼ 名義別 銘柄数")
-            s = df.loc[df["名義"].str.strip() != "", "名義"].value_counts()
+            owners_of = {(r["名義"], r["銘柄コード"] or r["銘柄名"]) for _, r in df.iterrows()}
+            s = pd.Series([o for o, _ in owners_of if o.strip()]).value_counts()
             if not s.empty:
                 st.bar_chart(s)
         with col_g3:
