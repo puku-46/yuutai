@@ -1,0 +1,39 @@
+name: yutai-alert
+
+on:
+  # 定時実行は GitHub の schedule ではなく、外部サービス(cron-job.org)から起動する。
+  # (GitHub の schedule は数時間遅れることがあるため)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "送信せず内容だけ表示する"
+        type: boolean
+        default: true
+      this_month:
+        description: "今月が期限の優待を全てお知らせする(月初に1回の運用)。オフなら期限の30・14・7・3・1・0日前だけ"
+        type: boolean
+        default: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install gspread requests
+      - name: Run yutai alert
+        env:
+          GSHEETS_TOML: ${{ secrets.GSHEETS_TOML }}
+          MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+          LINE_USER_IDS: ${{ secrets.LINE_USER_IDS }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          THIS_MONTH: ${{ inputs.this_month }}
+        run: |
+          args=""
+          if [ "$DRY_RUN" = "true" ]; then args="$args --dry-run"; fi
+          if [ "$THIS_MONTH" = "true" ]; then args="$args --this-month"; fi
+          python notify_yutai.py $args
