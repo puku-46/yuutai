@@ -1,0 +1,40 @@
+name: stock-alert
+
+on:
+  # 定時実行は GitHub の schedule ではなく、外部サービス(cron-job.org)から起動する。
+  #   前場引け: 平日 11:40 / 後場引け: 平日 15:40(日本時間)
+  # (GitHub の schedule は数時間遅れることがあるため)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "送信せず内容だけ表示する"
+        type: boolean
+        default: true
+      force:
+        description: "休場日・時間外でも判定する(テスト用)"
+        type: boolean
+        default: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install gspread yfinance pandas requests
+      - name: Run stock alert
+        env:
+          GSHEETS_TOML: ${{ secrets.GSHEETS_TOML }}
+          MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+          LINE_USER_IDS: ${{ secrets.LINE_USER_IDS }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          args=""
+          if [ "$DRY_RUN" = "true" ]; then args="$args --dry-run"; fi
+          if [ "$FORCE" = "true" ]; then args="$args --force"; fi
+          python notify.py $args
