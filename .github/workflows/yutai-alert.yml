@@ -27,7 +27,8 @@ jobs:
         run: pip install gspread requests
       - name: Run yutai alert
         env:
-          GSHEETS_TOML: ${{ secrets.GSHEETS_TOML }}
+        　GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
+          SPREADSHEET_URL: ${{ secrets.SPREADSHEET_URL }}
           MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
           LINE_USER_IDS: ${{ secrets.LINE_USER_IDS }}
           DRY_RUN: ${{ inputs.dry_run }}
